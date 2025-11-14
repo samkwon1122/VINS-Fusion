@@ -21,12 +21,16 @@
 #include "estimator/parameters.h"
 #include "utility/visualization.h"
 
+#include <sensor_msgs/CompressedImage.h>
+
 Estimator estimator;
 
 queue<sensor_msgs::ImuConstPtr> imu_buf;
 queue<sensor_msgs::PointCloudConstPtr> feature_buf;
 queue<sensor_msgs::ImageConstPtr> img0_buf;
 queue<sensor_msgs::ImageConstPtr> img1_buf;
+queue<sensor_msgs::CompressedImageConstPtr> img0_comp_buf;
+queue<sensor_msgs::CompressedImageConstPtr> img1_comp_buf;
 std::mutex m_buf;
 
 
@@ -44,6 +48,19 @@ void img1_callback(const sensor_msgs::ImageConstPtr &img_msg)
     m_buf.unlock();
 }
 
+void img0_comp_callback(const sensor_msgs::CompressedImageConstPtr &compressed_img_msg)
+{
+    m_buf.lock();
+    img0_comp_buf.push(compressed_img_msg);
+    m_buf.unlock();
+}
+
+void img1_comp_callback(const sensor_msgs::CompressedImageConstPtr &compressed_img_msg)
+{
+    m_buf.lock();
+    img1_comp_buf.push(compressed_img_msg);
+    m_buf.unlock();
+}
 
 cv::Mat getImageFromMsg(const sensor_msgs::ImageConstPtr &img_msg)
 {
@@ -64,6 +81,12 @@ cv::Mat getImageFromMsg(const sensor_msgs::ImageConstPtr &img_msg)
         ptr = cv_bridge::toCvCopy(img_msg, sensor_msgs::image_encodings::MONO8);
 
     cv::Mat img = ptr->image.clone();
+    return img;
+}
+
+cv::Mat getImageFromCompMsg(const sensor_msgs::CompressedImageConstPtr &img_msg)
+{
+    cv::Mat img = cv::imdecode(cv::Mat(img_msg->data), cv::IMREAD_GRAYSCALE);
     return img;
 }
 
@@ -120,6 +143,66 @@ void sync_process()
                 header = img0_buf.front()->header;
                 image = getImageFromMsg(img0_buf.front());
                 img0_buf.pop();
+            }
+            m_buf.unlock();
+            if(!image.empty())
+                estimator.inputImage(time, image);
+        }
+
+        std::chrono::milliseconds dura(2);
+        std::this_thread::sleep_for(dura);
+    }
+}
+
+void sync_process_comp()
+{
+    while(1)
+    {
+        if(STEREO)
+        {
+            cv::Mat image0, image1;
+            std_msgs::Header header;
+            double time = 0;
+            m_buf.lock();
+
+            if(!img0_comp_buf.empty() && !img1_comp_buf.empty())
+            {
+                double time0 = img0_comp_buf.front()->header.stamp.toSec();
+                double time1 = img1_comp_buf.front()->header.stamp.toSec();
+                if(time0 < time1 - 0.003)
+                {
+                    img0_comp_buf.pop();
+                }
+                else if(time0 > time1 + 0.003)
+                {
+                    img1_comp_buf.pop();
+                }
+                else
+                {
+                    time = img0_comp_buf.front()->header.stamp.toSec();
+                    header = img0_comp_buf.front()->header;
+                    image0 = getImageFromCompMsg(img0_comp_buf.front());
+                    img0_comp_buf.pop();
+                    image1 = getImageFromCompMsg(img1_comp_buf.front());
+                    img1_comp_buf.pop();
+                }
+            }
+            m_buf.unlock();
+            if(!image0.empty())
+                estimator.inputImage(time, image0, image1);
+        }
+        else
+        {
+            cv::Mat image;
+            std_msgs::Header header;
+            double time = 0;
+            m_buf.lock();
+            if(!img0_comp_buf.empty())
+            {
+                time = img0_comp_buf.front()->header.stamp.toSec();
+                header = img0_comp_buf.front()->header;
+                image = getImageFromCompMsg(img0_comp_buf.front());
+                img0_comp_buf.pop();
             }
             m_buf.unlock();
             if(!image.empty())
@@ -255,17 +338,36 @@ int main(int argc, char **argv)
         sub_imu = n.subscribe(IMU_TOPIC, 2000, imu_callback, ros::TransportHints().tcpNoDelay());
     }
     ros::Subscriber sub_feature = n.subscribe("/feature_tracker/feature", 2000, feature_callback);
-    ros::Subscriber sub_img0 = n.subscribe(IMAGE0_TOPIC, 100, img0_callback);
+    ros::Subscriber sub_img0;
     ros::Subscriber sub_img1;
-    if(STEREO)
+    if(USE_COMPRESSED_IMAGE)
     {
-        sub_img1 = n.subscribe(IMAGE1_TOPIC, 100, img1_callback);
+        sub_img0 = n.subscribe(IMAGE0_TOPIC, 100, img0_comp_callback);
+        if(STEREO)
+        {
+            sub_img1 = n.subscribe(IMAGE1_TOPIC, 100, img1_comp_callback);
+        }
+    }
+    else
+    {
+        sub_img0 = n.subscribe(IMAGE0_TOPIC, 100, img0_callback);
+        if(STEREO)
+        {
+            sub_img1 = n.subscribe(IMAGE1_TOPIC, 100, img1_callback);
+        }
     }
     ros::Subscriber sub_restart = n.subscribe("/vins_restart", 100, restart_callback);
     ros::Subscriber sub_imu_switch = n.subscribe("/vins_imu_switch", 100, imu_switch_callback);
     ros::Subscriber sub_cam_switch = n.subscribe("/vins_cam_switch", 100, cam_switch_callback);
 
-    std::thread sync_thread{sync_process};
+    if(USE_COMPRESSED_IMAGE)
+    {
+        std::thread sync_thread{sync_process_comp};
+    }
+    else
+    {
+        std::thread sync_thread{sync_process};
+    }
     ros::spin();
 
     return 0;
